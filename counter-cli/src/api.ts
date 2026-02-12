@@ -20,7 +20,7 @@ import { type ContractAddress } from '@midnight-ntwrk/compact-runtime';
 import { encodeCoinPublicKey, encodeContractAddress } from '@midnight-ntwrk/onchain-runtime-v2';
 import { FaucetAMM, type FaucetAMMPrivateState, witnesses } from '@midnight-ntwrk/counter-contract';
 import * as ledger from '@midnight-ntwrk/ledger-v7';
-import { unshieldedToken } from '@midnight-ntwrk/ledger-v7';
+import { unshieldedToken, encodeShieldedCoinInfo, rawTokenType } from '@midnight-ntwrk/ledger-v7';
 import { deployContract, findDeployedContract, submitCallTxAsync, createUnprovenCallTx } from '@midnight-ntwrk/midnight-js-contracts';
 import { httpClientProofProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
 import { indexerPublicDataProvider } from '@midnight-ntwrk/midnight-js-indexer-public-data-provider';
@@ -101,13 +101,91 @@ const callCircuitAsync = async (
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
 
   // Submit using the async path (bypasses scoped/tryApply)
-  const { txId, callTxData } = await submitCallTxAsync(providers, {
-    compiledContract: faucetAMMCompiledContract,
-    contractAddress,
-    circuitId: circuitId as FaucetAMMCircuits,
-    args,
-    privateStateId: 'faucetAMMPrivateState',
-  });
+  // Debug: dump all arguments
+  logger.info(`[callCircuitAsync] circuit=${circuitId}, args count=${args.length}`);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (typeof arg === 'bigint') {
+      logger.info(`  arg[${i}]: bigint = ${arg}`);
+    } else if (arg instanceof Uint8Array) {
+      logger.info(`  arg[${i}]: Uint8Array(${arg.length}) = ${Buffer.from(arg).toString('hex').slice(0, 80)}`);
+    } else if (typeof arg === 'object' && arg !== null) {
+      const keys = Object.keys(arg as Record<string, unknown>);
+      logger.info(`  arg[${i}]: object keys=[${keys.join(', ')}]`);
+      for (const key of keys) {
+        const val = (arg as Record<string, unknown>)[key];
+        if (val instanceof Uint8Array) {
+          logger.info(`    .${key}: Uint8Array(${val.length}) = ${Buffer.from(val).toString('hex').slice(0, 80)}`);
+        } else if (typeof val === 'bigint') {
+          logger.info(`    .${key}: bigint = ${val}`);
+        } else {
+          logger.info(`    .${key}: ${typeof val} = ${JSON.stringify(val)?.slice(0, 200)}`);
+        }
+      }
+    } else {
+      logger.info(`  arg[${i}]: ${typeof arg} = ${String(arg)}`);
+    }
+  }
+
+  let txId: string;
+  let callTxData: any;
+  try {
+    const result = await submitCallTxAsync(providers, {
+      compiledContract: faucetAMMCompiledContract,
+      contractAddress,
+      circuitId: circuitId as FaucetAMMCircuits,
+      args,
+      privateStateId: 'faucetAMMPrivateState',
+    });
+    txId = result.txId;
+    callTxData = result.callTxData;
+  } catch (submitErr: unknown) {
+    // Log the FULL cause chain — proof server errors are buried in Effect's FiberFailure
+    logger.error(`[callCircuitAsync] submitCallTxAsync FAILED for circuit ${circuitId}`);
+
+    // FiberFailureImpl stores its cause in Symbol.for("effect/Runtime/FiberFailure/Cause")
+    // Its toString() method renders the full cause tree with renderErrorCause: true
+    if (submitErr instanceof Error) {
+      logger.error(`[FULL ERROR toString] ${submitErr.toString()}`);
+      logger.error(`[ERROR name] ${submitErr.name}`);
+      logger.error(`[ERROR message] ${submitErr.message}`);
+
+      // Try JSON output which includes structured cause info
+      try {
+        logger.error(`[ERROR JSON] ${JSON.stringify(submitErr, null, 2).slice(0, 3000)}`);
+      } catch { /* ignore circular ref */ }
+
+      // Access Effect's internal cause via Symbol
+      const fiberCauseSymbol = Symbol.for('effect/Runtime/FiberFailure/Cause');
+      const effectCause = (submitErr as any)[fiberCauseSymbol];
+      if (effectCause) {
+        logger.error(`[EFFECT CAUSE] ${String(effectCause)}`);
+        try {
+          logger.error(`[EFFECT CAUSE JSON] ${JSON.stringify(effectCause).slice(0, 3000)}`);
+        } catch { /* ignore */ }
+      }
+    }
+
+    // Also walk the standard cause chain
+    let current: unknown = submitErr;
+    let depth = 0;
+    while (current && depth < 10) {
+      if (current instanceof Error) {
+        logger.error(`[cause depth=${depth}] ${current.constructor.name}: ${current.message}`);
+        current = current.cause;
+      } else if (typeof current === 'object' && current !== null) {
+        const obj = current as Record<string, unknown>;
+        logger.error(`[cause depth=${depth}] object keys: ${Object.keys(obj).join(', ')}`);
+        try { logger.error(`[cause depth=${depth}] ${JSON.stringify(obj).slice(0, 1000)}`); } catch { /* ignore */ }
+        current = (obj as any).cause ?? (obj as any).error ?? undefined;
+      } else {
+        logger.error(`[cause depth=${depth}] primitive: ${String(current)}`);
+        current = undefined;
+      }
+      depth++;
+    }
+    throw submitErr;
+  }
 
   // Wait for finalization
   logger.info(`Transaction submitted with txId: ${txId}, waiting for finalization...`);
@@ -138,19 +216,30 @@ export const joinContract = async (
   providers: FaucetAMMProviders,
   contractAddress: string,
 ): Promise<DeployedFaucetAMMContract> => {
-  const faucetAMMContract = await findDeployedContract(providers, {
+  logger.info(`[joinContract] Starting join for contract: ${contractAddress}`);
+  logger.info(`[joinContract] Calling findDeployedContract...`);
+
+  // Wrap in a timeout to prevent infinite hang
+  const TIMEOUT_MS = 120_000; // 2 minutes
+  const timeoutPromise = new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error(`joinContract timed out after ${TIMEOUT_MS / 1000}s — indexer may be unreachable`)), TIMEOUT_MS),
+  );
+
+  const findPromise = findDeployedContract(providers, {
     contractAddress,
     compiledContract: faucetAMMCompiledContract,
     privateStateId: 'faucetAMMPrivateState',
     initialPrivateState: {},
   });
-  logger.info(`Joined contract at address: ${faucetAMMContract.deployTxData.public.contractAddress}`);
-  
+
+  const faucetAMMContract = await Promise.race([findPromise, timeoutPromise]);
+  logger.info(`[joinContract] Joined contract at address: ${faucetAMMContract.deployTxData.public.contractAddress}`);
+
   // Initialize pool tracker with default fee (can't read ledger yet)
   initPoolTracker(faucetAMMContract.deployTxData.public.contractAddress, 10n);
   logger.warn('Joined existing contract - pool state tracker initialized to zeros');
   logger.warn('Perform operations to update local tracking');
-  
+
   return faucetAMMContract;
 };
 
@@ -169,10 +258,10 @@ export const deploy = async (
     args: [feeBps, initialNonce],
   });
   logger.info(`Deployed contract at address: ${faucetAMMContract.deployTxData.public.contractAddress}`);
-  
+
   // Initialize pool tracker
   initPoolTracker(faucetAMMContract.deployTxData.public.contractAddress, feeBps);
-  
+
   return faucetAMMContract;
 };
 
@@ -214,6 +303,81 @@ const buildShieldedRecipient = async (wallet: WalletFacade) => {
   };
 };
 
+// ============================================
+// COIN SELECTION HELPERS
+// ============================================
+
+/**
+ * Create a 32-byte domain separator from a token name string.
+ * This must match the contract's `pad(32, "...")` calls.
+ */
+const makeDomainSeparator = (tokenName: string): Uint8Array => {
+  const buf = new Uint8Array(32);
+  const encoded = new TextEncoder().encode(tokenName);
+  buf.set(encoded.slice(0, 32));
+  return buf;
+};
+
+// Domain separators matching the contract's token names
+const X_TOKEN_DOMAIN_SEP = makeDomainSeparator('Test token X');
+const Y_TOKEN_DOMAIN_SEP = makeDomainSeparator('Test token Y');
+const LP_TOKEN_DOMAIN_SEP = makeDomainSeparator('Pulse LP Token');
+
+/**
+ * Get the RawTokenType (color) for a token given the contract address.
+ */
+export const getTokenColor = (contractAddress: string, domainSep: Uint8Array): ledger.RawTokenType => {
+  return rawTokenType(domainSep, contractAddress);
+};
+
+/**
+ * Find a shielded coin in the wallet that matches the given token color
+ * and has at least `minAmount` value.
+ *
+ * Returns the coin encoded in Compact's ShieldedCoinInfo format:
+ * { nonce: Uint8Array, color: Uint8Array, value: bigint }
+ */
+export const findCoinForToken = async (
+  wallet: WalletFacade,
+  contractAddress: string,
+  domainSep: Uint8Array,
+  minAmount: bigint,
+): Promise<{ nonce: Uint8Array; color: Uint8Array; value: bigint }> => {
+  const tokenColor = getTokenColor(contractAddress, domainSep);
+  logger.info(`Looking for coin with color=${tokenColor}, minAmount=${minAmount}`);
+
+  const state = await Rx.firstValueFrom(wallet.state().pipe(Rx.filter((s) => s.isSynced)));
+  const availableCoins = state.shielded.availableCoins;
+
+  logger.info(`Wallet has ${availableCoins.length} available shielded coins`);
+  for (const ac of availableCoins) {
+    logger.info(`  coin: type=${ac.coin.type}, value=${ac.coin.value}`);
+  }
+
+  // Find a coin matching the token color with sufficient value
+  const matchingCoin = availableCoins.find(
+    (ac) => ac.coin.type === tokenColor && ac.coin.value >= minAmount,
+  );
+
+  if (!matchingCoin) {
+    // Show available balances for debugging
+    const balances = state.shielded.balances;
+    const debugInfo = Object.entries(balances)
+      .map(([type, val]) => `  ${type}: ${val}`)
+      .join('\n');
+    throw new Error(
+      `No shielded coin found for token color ${tokenColor} with value >= ${minAmount}.\n` +
+      `Available shielded balances:\n${debugInfo}\n` +
+      `Have you minted tokens first?`,
+    );
+  }
+
+  logger.info(`Found coin: type=${matchingCoin.coin.type}, value=${matchingCoin.coin.value}, nonce=${matchingCoin.coin.nonce}`);
+
+  // Encode to Compact's ShieldedCoinInfo format
+  return encodeShieldedCoinInfo(matchingCoin.coin);
+};
+
 export const mintTokensX = async (
   providers: FaucetAMMProviders,
   faucetAMMContract: DeployedFaucetAMMContract,
@@ -221,10 +385,10 @@ export const mintTokensX = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Minting ${amount} X tokens (shielded) via submitCallTxAsync...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
   logger.info(`Recipient shielded coin public key: ${Buffer.from(recipient.left.bytes).toString('hex')}`);
-  
+
   const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'mintTestTokensX', [amount, recipient]);
   logger.info(`mintTestTokensX finalized in block ${finalizedTxData.blockHeight}`);
   return finalizedTxData;
@@ -237,9 +401,9 @@ export const mintTokensY = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Minting ${amount} Y tokens (shielded) via submitCallTxAsync...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
+
   const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'mintTestTokensY', [amount, recipient]);
   logger.info(`mintTestTokensY finalized in block ${finalizedTxData.blockHeight}`);
   return finalizedTxData;
@@ -258,12 +422,18 @@ export const initLiquidity = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Initializing liquidity pool: ${xIn} X + ${yIn} Y -> ${lpOut} LP...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
-  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'initLiquidity', [xIn, yIn, lpOut, recipient]);
+  const contractAddr = faucetAMMContract.deployTxData.public.contractAddress;
+
+  // Find user's X and Y coins to consume
+  const xCoin = await findCoinForToken(wallet, contractAddr, X_TOKEN_DOMAIN_SEP, xIn);
+  const yCoin = await findCoinForToken(wallet, contractAddr, Y_TOKEN_DOMAIN_SEP, yIn);
+  logger.info(`Found X coin (value=${xCoin.value}) and Y coin (value=${yCoin.value}) for initLiquidity`);
+
+  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'initLiquidity', [xIn, yIn, lpOut, recipient, xCoin, yCoin]);
   logger.info(`initLiquidity finalized in block ${finalizedTxData.blockHeight}`);
-  
+
   // Update local pool tracker
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   updatePoolTracker(contractAddress, {
@@ -272,7 +442,7 @@ export const initLiquidity = async (
     lpCirculatingSupply: lpOut,
   });
   logger.info(`Pool tracker updated: xLiq=${xIn}, yLiq=${yIn}, lpSupply=${lpOut}`);
-  
+
   return finalizedTxData;
 };
 
@@ -285,12 +455,17 @@ export const addLiquidity = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Adding liquidity: ${xIn} X + ${yIn} Y -> ${lpOut} LP...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
-  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'addLiquidity', [xIn, yIn, lpOut, recipient]);
+  const contractAddr = faucetAMMContract.deployTxData.public.contractAddress;
+
+  // Find user's X and Y coins to consume
+  const xCoin = await findCoinForToken(wallet, contractAddr, X_TOKEN_DOMAIN_SEP, xIn);
+  const yCoin = await findCoinForToken(wallet, contractAddr, Y_TOKEN_DOMAIN_SEP, yIn);
+
+  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'addLiquidity', [xIn, yIn, lpOut, recipient, xCoin, yCoin]);
   logger.info(`addLiquidity finalized in block ${finalizedTxData.blockHeight}`);
-  
+
   // Update local pool tracker
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   const tracker = poolTrackers.get(contractAddress);
@@ -300,7 +475,7 @@ export const addLiquidity = async (
     tracker.lpCirculatingSupply += lpOut;
     logger.info(`Pool tracker updated: xLiq=${tracker.xLiquidity}, yLiq=${tracker.yLiquidity}, lpSupply=${tracker.lpCirculatingSupply}`);
   }
-  
+
   return finalizedTxData;
 };
 
@@ -313,12 +488,16 @@ export const removeLiquidity = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Removing liquidity: ${lpIn} LP -> ${xOut} X + ${yOut} Y...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
-  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'removeLiquidity', [lpIn, xOut, yOut, recipient]);
+  const contractAddr = faucetAMMContract.deployTxData.public.contractAddress;
+
+  // Find user's LP coin to consume
+  const lpCoin = await findCoinForToken(wallet, contractAddr, LP_TOKEN_DOMAIN_SEP, lpIn);
+
+  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'removeLiquidity', [lpIn, xOut, yOut, recipient, lpCoin]);
   logger.info(`removeLiquidity finalized in block ${finalizedTxData.blockHeight}`);
-  
+
   // Update local pool tracker
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   const tracker = poolTrackers.get(contractAddress);
@@ -328,7 +507,7 @@ export const removeLiquidity = async (
     tracker.lpCirculatingSupply -= lpIn;
     logger.info(`Pool tracker updated: xLiq=${tracker.xLiquidity}, yLiq=${tracker.yLiquidity}, lpSupply=${tracker.lpCirculatingSupply}`);
   }
-  
+
   return finalizedTxData;
 };
 
@@ -341,22 +520,26 @@ export const swapXToY = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Swapping ${xIn} X (fee: ${xFee}) -> ${yOut} Y...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
-  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'swapXToY', [xIn, xFee, yOut, recipient]);
+  const contractAddr = faucetAMMContract.deployTxData.public.contractAddress;
+
+  // Find user's X coin to consume
+  const xCoin = await findCoinForToken(wallet, contractAddr, X_TOKEN_DOMAIN_SEP, xIn);
+
+  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'swapXToY', [xIn, xFee, yOut, recipient, xCoin]);
   logger.info(`swapXToY finalized in block ${finalizedTxData.blockHeight}`);
-  
+
   // Update local pool tracker
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   const tracker = poolTrackers.get(contractAddress);
   if (tracker) {
-    tracker.xLiquidity += xIn;
+    tracker.xLiquidity += xIn - xFee;  // contract: xLiquidity += (xIn - xFee), fee deducted from liquidity
     tracker.yLiquidity -= yOut;
     tracker.xRewards += xFee;
     logger.info(`Pool tracker updated: xLiq=${tracker.xLiquidity}, yLiq=${tracker.yLiquidity}, xRewards=${tracker.xRewards}`);
   }
-  
+
   return finalizedTxData;
 };
 
@@ -369,22 +552,26 @@ export const swapYToX = async (
   wallet: WalletFacade,
 ): Promise<FinalizedTxData> => {
   logger.info(`Swapping ${yIn} Y -> ${xOut} X (fee: ${xFee})...`);
-  
+
   const recipient = await buildShieldedRecipient(wallet);
-  
-  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'swapYToX', [yIn, xFee, xOut, recipient]);
+  const contractAddr = faucetAMMContract.deployTxData.public.contractAddress;
+
+  // Find user's Y coin to consume
+  const yCoin = await findCoinForToken(wallet, contractAddr, Y_TOKEN_DOMAIN_SEP, yIn);
+
+  const finalizedTxData = await callCircuitAsync(providers, faucetAMMContract, 'swapYToX', [yIn, xFee, xOut, recipient, yCoin]);
   logger.info(`swapYToX finalized in block ${finalizedTxData.blockHeight}`);
-  
+
   // Update local pool tracker
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   const tracker = poolTrackers.get(contractAddress);
   if (tracker) {
-    tracker.xLiquidity -= xOut;
+    tracker.xLiquidity -= xOut + xFee;  // contract: xLiquidity -= (xOut + xFee), fee comes from liquidity
     tracker.yLiquidity += yIn;
     tracker.xRewards += xFee;
     logger.info(`Pool tracker updated: xLiq=${tracker.xLiquidity}, yLiq=${tracker.yLiquidity}, xRewards=${tracker.xRewards}`);
   }
-  
+
   return finalizedTxData;
 };
 
@@ -438,10 +625,10 @@ export const getPoolStatus = async (
   lpCirculatingSupply: bigint;
 }> => {
   logger.info('Reading pool status from contract ledger...');
-  
+
   const contractAddress = faucetAMMContract.deployTxData.public.contractAddress;
   const tracker = poolTrackers.get(contractAddress);
-  
+
   if (!tracker) {
     logger.warn('No local pool tracker found. Returning default values.');
     logger.warn('Note: Ledger state reading requires indexer API (not yet available)');
@@ -453,7 +640,7 @@ export const getPoolStatus = async (
       lpCirculatingSupply: 0n,
     };
   }
-  
+
   logger.info(`Pool state (client-side tracking): x=${tracker.xLiquidity}, y=${tracker.yLiquidity}, lp=${tracker.lpCirculatingSupply}`);
   return { ...tracker };
 };
@@ -824,15 +1011,15 @@ export const buildFreshWallet = async (config: Config): Promise<WalletContext> =
 
 /**
  * Build a wallet from a 24-word BIP39 mnemonic phrase.
- * 
+ *
  * This function allows you to restore an existing wallet using your mnemonic backup.
  * The mnemonic is converted to a seed using BIP39 standard, then the wallet is
  * initialized with the same process as a new wallet.
- * 
+ *
  * @param config - Network configuration (preprod/preview)
  * @param mnemonic - 24-word mnemonic phrase (space-separated)
  * @returns WalletContext with the restored wallet
- * 
+ *
  * @example
  * ```typescript
  * const mnemonic = "word1 word2 word3 ... word24";
@@ -859,7 +1046,7 @@ export const buildWalletFromMnemonic = async (config: Config, mnemonic: string):
 /**
  * Generate a new 24-word BIP39 mnemonic and display it to the user.
  * This is useful for creating a new wallet with a human-readable backup.
- * 
+ *
  * @param config - Network configuration
  * @returns WalletContext with the new wallet AND the mnemonic phrase
  */
@@ -906,7 +1093,7 @@ export const configureProviders = async (ctx: WalletContext, config: Config) => 
     }),
     publicDataProvider: indexerPublicDataProvider(config.indexer, config.indexerWS),
     zkConfigProvider,
-    proofProvider: httpClientProofProvider(config.proofServer, zkConfigProvider),
+    proofProvider: httpClientProofProvider(config.proofServer, zkConfigProvider, { timeout: 3_600_000 }),
     walletProvider: walletAndMidnightProvider,
     midnightProvider: walletAndMidnightProvider,
   };

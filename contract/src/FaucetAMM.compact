@@ -1,7 +1,7 @@
 pragma language_version >= 0.20;
 
-// FaucetAMM contract using SHIELDED tokens (mintShieldedToken)
-// Combines a Faucet and an AMM for testing purposes
+// FaucetAMM contract using SHIELDED tokens with real token deduction
+// Users must provide actual coins which are consumed via receiveShielded
 
 import CompactStandardLibrary;
 
@@ -23,7 +23,12 @@ export ledger lpCirculatingSupply: Uint<128>;
 export ledger mintCounter: Counter;
 export ledger mintNonce: Bytes<32>;
 
-// Only initializes the ledger contract state but doesn't yet initialize the liquidity 
+// Token type (color) storage — set on first mint, used to verify received coins
+export ledger xTokenType: Bytes<32>;
+export ledger yTokenType: Bytes<32>;
+export ledger lpTokenType: Bytes<32>;
+
+// Only initializes the ledger contract state but doesn't yet initialize the liquidity
 constructor(
     f: Uint<16>,
     initialNonce: Bytes<32>
@@ -39,15 +44,20 @@ constructor(
     mintNonce = disclose(initialNonce);
 }
 
-// Helper: evolve the nonce and mint a shielded token
+// Helper: check if a Bytes<32> is all zeros
+circuit isZero(a: Bytes<32>): Boolean {
+    return a == pad(32, '');
+}
+
+// Helper: evolve the nonce and mint a shielded token, returns ShieldedCoinInfo
 circuit doShieldedMint(
     tokenName: Bytes<32>,
     amount: Uint<64>,
     recipient: Either<ZswapCoinPublicKey, ContractAddress>
-): [] {
+): ShieldedCoinInfo {
     mintCounter.increment(1);
     mintNonce = evolveNonce(mintCounter, mintNonce);
-    mintShieldedToken(
+    return mintShieldedToken(
         tokenName,
         disclose(amount),
         mintNonce,
@@ -55,52 +65,86 @@ circuit doShieldedMint(
     );
 }
 
+// Helper: receive a shielded coin, consume it fully, mint change back to user
+// Uses receiveShielded + doShieldedMint instead of sendImmediateShielded (which fails to prove)
+circuit doReceiveAndChange(
+    coin: ShieldedCoinInfo,
+    expectedColor: Bytes<32>,
+    amount: Uint<64>,
+    tokenName: Bytes<32>,
+    changeRecipient: Either<ZswapCoinPublicKey, ContractAddress>
+): [] {
+    assert(coin.color == expectedColor, "Wrong token type");
+    assert(coin.value >= amount, "Insufficient coin value");
+
+    // Consume the FULL coin
+    receiveShielded(disclose(coin));
+
+    // Mint change back to user (coin.value - amount)
+    const change = (coin.value - disclose(amount)) as Uint<64>;
+    doShieldedMint(tokenName, change, changeRecipient);
+}
+
 // MINT FUNCTIONS - Using SHIELDED tokens
 export circuit mintTestTokensX(
-    xOut: Uint<64>, 
+    xOut: Uint<64>,
     recipient: Either<ZswapCoinPublicKey, ContractAddress>
 ): [] {
-    doShieldedMint(getXTokenName(), xOut, recipient);
+    const ret = doShieldedMint(getXTokenName(), xOut, recipient);
+    // Store token type on first mint
+    if (isZero(xTokenType)) {
+        xTokenType = ret.color;
+    }
 }
 
 export circuit mintTestTokensY(
     yOut: Uint<64>,
     recipient: Either<ZswapCoinPublicKey, ContractAddress>
 ): [] {
-    doShieldedMint(getYTokenName(), yOut, recipient);
+    const ret = doShieldedMint(getYTokenName(), yOut, recipient);
+    // Store token type on first mint
+    if (isZero(yTokenType)) {
+        yTokenType = ret.color;
+    }
 }
 
-// LIQUIDITY FUNCTIONS - Using SHIELDED tokens
-// receive xIn
-// receive yIn
-// mint and send lpOut to recipient
+// LIQUIDITY FUNCTIONS
 export circuit initLiquidity(
     xIn: Uint<64>,
     yIn: Uint<64>,
     lpOut: Uint<64>,
-    recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    recipient: Either<ZswapCoinPublicKey, ContractAddress>,
+    xCoin: ShieldedCoinInfo,
+    yCoin: ShieldedCoinInfo
 ): [] {
     assert(lpCirculatingSupply == 0, "Already initialized");
     assert(lpOut*lpOut <= xIn*yIn, "Too many LP tokens taken");
 
-    // mint and send lp tokens to recipient (shielded)
-    lpCirculatingSupply = disclose(lpOut);
-    doShieldedMint(getLPTokenName(), lpOut, recipient);
+    // Consume user's X and Y coins (deduct from wallet)
+    const caller = left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey());
+    doReceiveAndChange(xCoin, xTokenType, xIn, getXTokenName(), caller);
+    doReceiveAndChange(yCoin, yTokenType, yIn, getYTokenName(), caller);
 
-    // Note: For testing, we don't actually receive tokens (faucet mode)
-    // Just update ledger state
+    // Mint and send LP tokens to recipient
+    lpCirculatingSupply = disclose(lpOut);
+    const lpRet = doShieldedMint(getLPTokenName(), lpOut, recipient);
+    // Store LP token type on first mint
+    if (isZero(lpTokenType)) {
+        lpTokenType = lpRet.color;
+    }
+
+    // Update liquidity state
     xLiquidity = disclose(xIn);
     yLiquidity = disclose(yIn);
 }
 
-// receive xLiquidity + xIn
-// receive yLiquidity + yIn
-// mint and send lpOut to recipient
 export circuit addLiquidity(
     xIn: Uint<64>,
     yIn: Uint<64>,
     lpOut: Uint<64>,
-    recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    recipient: Either<ZswapCoinPublicKey, ContractAddress>,
+    xCoin: ShieldedCoinInfo,
+    yCoin: ShieldedCoinInfo
 ): [] {
     assert(lpCirculatingSupply > 0, "Not yet initialized");
 
@@ -117,11 +161,16 @@ export circuit addLiquidity(
         assert(yLhs <= yRhs, "Too many LP tokens taken (bound by yIn)");
     }
 
-    // send lp tokens to recipient (shielded)
+    // Consume user's X and Y coins (deduct from wallet)
+    const caller = left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey());
+    doReceiveAndChange(xCoin, xTokenType, xIn, getXTokenName(), caller);
+    doReceiveAndChange(yCoin, yTokenType, yIn, getYTokenName(), caller);
+
+    // Mint LP tokens to recipient
     lpCirculatingSupply = lpCirculatingSupply + disclose(lpOut) as Uint<128>;
     doShieldedMint(getLPTokenName(), lpOut, recipient);
 
-    // Update liquidity (faucet mode - no actual receive needed)
+    // Update liquidity state
     xLiquidity = xLiquidity + xLiquidityAdded as Uint<128>;
     yLiquidity = yLiquidity + yLiquidityAdded as Uint<128>;
 }
@@ -130,72 +179,95 @@ export circuit removeLiquidity(
     lpIn: Uint<64>,
     xOut: Uint<64>,
     yOut: Uint<64>,
-    recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    recipient: Either<ZswapCoinPublicKey, ContractAddress>,
+    lpCoin: ShieldedCoinInfo
 ): [] {
     const xLhs = xOut * lpCirculatingSupply;
     const xRhs = lpIn * xLiquidity;
     assert(xLhs <= xRhs, "Too many X tokens taken");
-    
+
     const yLhs = yOut * lpCirculatingSupply;
     const yRhs = lpIn * yLiquidity;
     assert(yLhs <= yRhs, "Too many Y tokens taken");
 
-    // Update LP supply (faucet mode)
+    // Consume user's LP coins (deduct from wallet)
+    const caller = left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey());
+    doReceiveAndChange(lpCoin, lpTokenType, lpIn, getLPTokenName(), caller);
+
+    // Update LP supply
     lpCirculatingSupply = lpCirculatingSupply - disclose(lpIn);
 
-    // send x tokens to recipient (shielded)
+    // Send X tokens to recipient
     xLiquidity = xLiquidity - disclose(xOut);
     doShieldedMint(getXTokenName(), xOut, recipient);
 
-    // send y tokens to recipient (shielded)
+    // Send Y tokens to recipient
     yLiquidity = yLiquidity - disclose(yOut);
     doShieldedMint(getYTokenName(), yOut, recipient);
 }
+
+// SWAP FUNCTIONS - User provides input coin via receiveShielded, receives output via mint
 
 export circuit swapXToY(
     xIn: Uint<64>,
     xFee: Uint<64>,
     yOut: Uint<64>,
-    recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    recipient: Either<ZswapCoinPublicKey, ContractAddress>,
+    xCoin: ShieldedCoinInfo
 ): [] {
-    assert(xFee * 10000 >= xIn * feeBps, "Fee too low");
+    // Fee validation: xFee >= xIn * feeBps / 10000 (without division)
+    assert(xFee * 10000 >= xIn * feeBps, "Insufficient fee");
 
-    const initialK = calcK(xLiquidity, yLiquidity);
+    // Net X added to pool (after fee)
+    const xNet = xIn - xFee;
 
-    // Update liquidity (faucet mode)
-    xRewards = xRewards + disclose(xFee) as Uint<128>;
-    xLiquidity = xLiquidity + disclose(xIn - xFee) as Uint<128>;
+    // Constant product invariant: K_new >= K_old
+    const oldK = calcK(xLiquidity, yLiquidity);
+    const newK = calcK((xLiquidity + disclose(xNet)) as Uint<128>, (yLiquidity - disclose(yOut)) as Uint<128>);
+    assert(newK >= oldK, "K invariant violated");
 
-    // send y tokens to recipient (shielded)
+    // Consume user's X coin
+    const caller = left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey());
+    doReceiveAndChange(xCoin, xTokenType, xIn, getXTokenName(), caller);
+
+    // Update state
+    xLiquidity = xLiquidity + disclose(xNet) as Uint<128>;
     yLiquidity = yLiquidity - disclose(yOut);
+    xRewards = xRewards + disclose(xFee) as Uint<128>;
+
+    // Mint Y tokens to recipient
     doShieldedMint(getYTokenName(), yOut, recipient);
-
-    const finalK = calcK(xLiquidity, yLiquidity);
-
-    assert(finalK >= initialK, "Final k smaller than initial k");
 }
 
 export circuit swapYToX(
     yIn: Uint<64>,
     xFee: Uint<64>,
     xOut: Uint<64>,
-    recipient: Either<ZswapCoinPublicKey, ContractAddress>
+    recipient: Either<ZswapCoinPublicKey, ContractAddress>,
+    yCoin: ShieldedCoinInfo
 ): [] {
-    assert(xFee * (10000 - feeBps) >= xOut * feeBps, "Fee too low");
+    // Fee validation (mirror of swapXToY)
+    assert(xFee * 10000 >= yIn * feeBps, "Insufficient fee");
 
-    const initialK = calcK(xLiquidity, yLiquidity);
+    // Net Y added to pool (after fee deducted from output)
+    const yNet = yIn - xFee;
 
-    // send x tokens to recipient (shielded)
+    // Constant product invariant: K_new >= K_old
+    const oldK = calcK(xLiquidity, yLiquidity);
+    const newK = calcK((xLiquidity - disclose(xOut)) as Uint<128>, (yLiquidity + disclose(yNet)) as Uint<128>);
+    assert(newK >= oldK, "K invariant violated");
+
+    // Consume user's Y coin (same doReceiveAndChange as swapXToY uses)
+    const caller = left<ZswapCoinPublicKey, ContractAddress>(ownPublicKey());
+    doReceiveAndChange(yCoin, yTokenType, yIn, getYTokenName(), caller);
+
+    // Update state
+    yLiquidity = yLiquidity + disclose(yNet) as Uint<128>;
+    xLiquidity = xLiquidity - disclose(xOut);
     xRewards = xRewards + disclose(xFee) as Uint<128>;
-    xLiquidity = xLiquidity - disclose(xOut + xFee);
+
+    // Mint X tokens to recipient
     doShieldedMint(getXTokenName(), xOut, recipient);
-
-    // Update y liquidity (faucet mode)
-    yLiquidity = yLiquidity + disclose(yIn) as Uint<128>;
-
-    const finalK = calcK(xLiquidity, yLiquidity);
-
-    assert(finalK >= initialK, "Final k smaller than initial k");
 }
 
 circuit getLPTokenName(): Bytes<32> {

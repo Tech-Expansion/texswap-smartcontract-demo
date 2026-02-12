@@ -56,8 +56,8 @@ export class PreprodConfig implements Config {
   logDir = path.resolve(currentDir, '..', 'logs', 'preprod', `${new Date().toISOString()}.log`);
   indexer = 'https://indexer.preprod.midnight.network/api/v3/graphql';
   indexerWS = 'wss://indexer.preprod.midnight.network/api/v3/graphql/ws';
-  node = 'http://localhost:9945';
-  proofServer = 'http://127.0.0.1:6300';
+  node = 'https://rpc.preprod.midnight.network';
+  proofServer = 'http://65.108.14.87:6300';
   constructor() {
     setNetworkId('preprod');
   }

@@ -157,7 +157,7 @@ const joinContract = async (providers: FaucetAMMProviders, rli: Interface): Prom
 const startDustMonitor = async (wallet: api.WalletContext['wallet'], rli: Interface): Promise<void> => {
   console.log('');
   // Use readline question to wait for Enter — the monitor will render above this line
-  const stopPromise = rli.question('  Press Enter to return to menu...\n').then(() => {});
+  const stopPromise = rli.question('  Press Enter to return to menu...\n').then(() => { });
   await api.monitorDustBalance(wallet, stopPromise);
   console.log('');
 };
@@ -186,6 +186,13 @@ const deployOrJoin = async (
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           console.log(`\n  ✗ Deploy failed: ${msg}`);
+          // VERBOSE DEBUG: Log full error details
+          if (e instanceof Error) {
+            console.error(`\n  ═══ FULL ERROR DETAILS ═══`);
+            console.error(`  Message: ${e.message}`);
+            console.error(`  Stack: ${e.stack}`);
+            logger.error({ err: e, stack: e.stack, cause: e.cause }, `Deploy error: ${e.message}`);
+          }
           // Log the full cause chain to help debug WASM/ledger errors
           if (e instanceof Error && e.cause) {
             let cause: unknown = e.cause;
@@ -208,10 +215,16 @@ const deployOrJoin = async (
         break;
       case '2':
         try {
-          return await joinContract(providers, rli);
+          const contractAddress = await rli.question('Enter the contract address (hex): ');
+          const contract = await api.withStatus('Joining existing contract', () =>
+            api.joinContract(providers, contractAddress.trim()),
+          );
+          console.log(`  Contract joined at: ${contract.deployTxData.public.contractAddress}\n`);
+          return contract;
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           console.log(`  ✗ Failed to join contract: ${msg}\n`);
+          logger.error({ err: e }, `Join contract error: ${msg}`);
         }
         break;
       case '3':
@@ -245,24 +258,26 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
       case '1':
         try {
           const amount = await rli.question('Enter amount of X tokens to mint: ');
-          await api.withStatus('Minting X tokens (shielded)', () => 
+          await api.withStatus('Minting X tokens (shielded)', () =>
             api.mintTokensX(providers, mintContract, BigInt(amount), walletCtx.wallet)
           );
           console.log(`  ✓ Minted ${amount} X tokens (shielded)\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Mint X tokens failed: ${msg}`);
           console.log(`  ✗ Mint X tokens failed: ${msg}\n`);
         }
         break;
       case '2':
         try {
           const amount = await rli.question('Enter amount of Y tokens to mint: ');
-          await api.withStatus('Minting Y tokens (shielded)', () => 
+          await api.withStatus('Minting Y tokens (shielded)', () =>
             api.mintTokensY(providers, mintContract, BigInt(amount), walletCtx.wallet)
           );
           console.log(`  ✓ Minted ${amount} Y tokens (shielded)\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Mint Y tokens failed: ${msg}`);
           console.log(`  ✗ Mint Y tokens failed: ${msg}\n`);
         }
         break;
@@ -277,6 +292,7 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`  ✓ Liquidity initialized: ${xIn} X + ${yIn} Y -> ${lpOut} LP\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Init liquidity failed: ${msg}`);
           console.log(`  ✗ Init liquidity failed: ${msg}\n`);
         }
         break;
@@ -291,6 +307,7 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`  ✓ Added liquidity: ${xIn} X + ${yIn} Y -> ${lpOut} LP\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Add liquidity failed: ${msg}`);
           console.log(`  ✗ Add liquidity failed: ${msg}\n`);
         }
         break;
@@ -305,6 +322,7 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`  ✓ Removed liquidity: ${lpIn} LP -> ${xOut} X + ${yOut} Y\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Remove liquidity failed: ${msg}`);
           console.log(`  ✗ Remove liquidity failed: ${msg}\n`);
         }
         break;
@@ -319,6 +337,7 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`  ✓ Swapped ${xIn} X -> ${yOut} Y (fee: ${xFee})\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Swap X to Y failed: ${msg}`);
           console.log(`  ✗ Swap X to Y failed: ${msg}\n`);
         }
         break;
@@ -333,6 +352,7 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`  ✓ Swapped ${yIn} Y -> ${xOut} X (fee: ${xFee})\n`);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Swap Y to X failed: ${msg}`);
           console.log(`  ✗ Swap Y to X failed: ${msg}\n`);
         }
         break;
@@ -346,11 +366,11 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           console.log(`X Token Liquidity: ${poolStatus.xLiquidity}`);
           console.log(`Y Token Liquidity: ${poolStatus.yLiquidity}`);
           console.log(`LP Token Supply: ${poolStatus.lpCirculatingSupply}`);
-          
+
           // Calculate constant product k
           const k = poolStatus.xLiquidity * poolStatus.yLiquidity;
           console.log(`Constant Product (k): ${k}`);
-          
+
           // Calculate current price if pool has liquidity
           if (poolStatus.xLiquidity > 0n && poolStatus.yLiquidity > 0n) {
             const priceXtoY = Number(poolStatus.yLiquidity) / Number(poolStatus.xLiquidity);
@@ -360,9 +380,9 @@ const mainLoop = async (providers: FaucetAMMProviders, walletCtx: api.WalletCont
           }
           console.log('===================');
           console.log('\n💡 Note: This is a FAUCET AMM for testing.');
-          console.log('   Tokens are NOT actually transferred from your wallet.');
-          console.log('   Liquidity operations only UPDATE ledger state.');
-          console.log('   Direct ledger reading requires indexer API (not yet implemented).');
+          console.log('   Mint functions create tokens from nothing (faucet).');
+          console.log('   Liquidity & swap operations consume real tokens from your wallet.');
+          console.log('   Pool status is tracked client-side (ledger reading requires indexer).');
           console.log('   Track your operations via transaction logs above.\n');
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);

@@ -13,6 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// CRITICAL: Override Node.js undici's default 5-minute headersTimeout/bodyTimeout
+// Shielded k=14 ZK proof generation takes 15+ minutes, so we need 60-minute timeouts
+import { Agent, setGlobalDispatcher } from 'undici';
+setGlobalDispatcher(new Agent({
+    headersTimeout: 3_600_000,  // 60 minutes
+    bodyTimeout: 3_600_000,     // 60 minutes
+    connectTimeout: 60_000,     // 1 minute for connection
+}));
+
 import { createLogger } from './logger-utils.js';
 import { run } from './cli.js';
 import { PreprodConfig } from './config.js';
